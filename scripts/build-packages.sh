@@ -30,7 +30,7 @@ lock "$ROOT/out/repo.lock"
 build_pacman_conf "$PACMAN_CONF"
 
 register_binfmt
-trap 'chroot_umount "$CHROOT"' EXIT
+trap 'umount -l "$CHROOT/ccache" 2>/dev/null || true; chroot_umount "$CHROOT"' EXIT
 new=0; [ -d "$CHROOT/usr" ] || new=1
 mkdir -p "$CHROOT"
 chroot_mount "$CHROOT"
@@ -46,6 +46,15 @@ cp /etc/resolv.conf "$CHROOT/etc/resolv.conf"
 # -u too: when the repos move (a new Valve hotfix line), a chroot left on the old versions can't
 # install a dependency whose new version breaks an installed package's exact pin (gcc/gcc-libs)
 pacman_root "$CHROOT" -Syu >/dev/null
+# ccache, its cache outside the chroot (build/ccache, mounted at /ccache): deleting the chroot to
+# start clean keeps it, and a rebuild of the same C/C++ sources mostly comes from it. A PKGBUILD
+# can still opt out with options=(!ccache). Set up here, not only in a new chroot, for old ones.
+pacman_root "$CHROOT" -S --needed ccache >/dev/null
+sed -i 's/^BUILDENV=(\(.*\)!ccache/BUILDENV=(\1ccache/' "$CHROOT/etc/makepkg.conf"
+mkdir -p "$ROOT/build/ccache" "$CHROOT/ccache"
+[ -f "$ROOT/build/ccache/ccache.conf" ] || echo "max_size = 30G" >"$ROOT/build/ccache/ccache.conf"
+chown 1000:1000 "$ROOT/build/ccache"
+mount --bind "$ROOT/build/ccache" "$CHROOT/ccache"
 
 names=("$@")
 [ ${#names[@]} -gt 0 ] || mapfile -t names < <(find "$ROOT/packages" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
@@ -103,7 +112,7 @@ for name in "${order[@]}"; do
   # PKGDEST apart from the sources, so a package used as a source isn't taken for ours. A clean
   # environment: the build's own env holds local.env's secrets (WIFI_PSK, the Discord webhook)
   clean_env=(PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/home/builder USER=builder LOGNAME=builder
-       LANG=C.UTF-8 TERM="${TERM:-dumb}")
+       LANG=C.UTF-8 TERM="${TERM:-dumb}" CCACHE_DIR=/ccache)
   for v in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
     if [ -n "${!v:-}" ]; then clean_env+=("$v=${!v}"); fi
   done
