@@ -653,6 +653,11 @@ class Plugin:
         await power("SetGame", key(appid), json.dumps(settings))
         return await self.perf_get_game(appid)
 
+    async def perf_forget_auto_tdp(self, appid: int) -> dict:
+        """The clocks Auto TDP learned for a game: forgotten, it searches from full clocks again."""
+        await power("ForgetAutoTdp", key(appid))
+        return await self.perf_get_game(appid)
+
     async def get_refresh(self) -> dict:
         """The rates there are, the all-games one (set in Device Settings), the games' own, and
         Frame Gen's (which wins while it's on for a game)."""

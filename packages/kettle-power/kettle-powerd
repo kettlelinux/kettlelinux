@@ -27,7 +27,14 @@ step that failed for a while. A game held back by the GPU at its full clock hold
 the CPU is lowered then, until the GPU stops being the limit. A game that stays below the target
 without any of Auto TDP's caps (its own frame cap, its CPU) is held at the frame rate it reaches
 there instead. A loading screen (under 10 fps) counts as no frames: it neither moves the caps nor
-sets the rate held. Steam's TDP limit still applies on top.
+sets the rate held, and runs without Auto TDP's CPU caps. Steam's TDP limit still applies on top.
+
+Each CPU cluster has caps of its own (a game's main thread needs the prime core, its little
+cores often idle). A lowered cap is kept only if the frame pacing holds too: the share of
+frames well over the target's frame time (mangoapp's frametimes) may not grow much. What a game
+held at, per target frame rate and GPU mode, is kept in learned.json: the next session (and
+the search after a pause) starts from the caps it held at or below 80% of the time, and
+searches on from there.
 
   kettle-powerd            run the daemon (system bus, root)
   kettle-powerd --restore  hand the fan back to the kernel and lift every cap, the GPU's to
@@ -67,7 +74,7 @@ CUSTOM = "Custom"  # charge speed set as a current (charge_custom_ua)
 CUSTOM_MIN_UA = 500_000
 CUSTOM_STEP_UA = 500_000
 FPS_FILES = "/run/user"  # <uid>/kettle-fps, written by mangoapp about once a second
-FPS_MAX_BYTES = 4096  # kettle-fps is a few short lines
+FPS_MAX_BYTES = 8192  # kettle-fps is a few short lines and a second's frame times
 FPS_STALE = 3  # s: an older frame rate means no game is drawing (paused, loading, gone)
 FPS_LOADING = 10  # fps: a game drawing slower than this is on a loading screen, not playing
 AUTO_RESET = 10  # s without frames: Auto TDP starts again from no cap
@@ -80,6 +87,18 @@ AUTO_GPU_BUSY = 0.9  # a capped GPU this busy is at its limit
 AUTO_STUCK = 3  # ticks falling short with neither unit at its limit before raising anyway
 AUTO_REACH = 10  # ticks of frame rates without Auto TDP's caps that tell what a game reaches
 AUTO_PROBE = 30  # ticks holding a reached rate below the target before checking it without the caps
+AUTO_LOAD_LIFT = True  # a loading screen runs without Auto TDP's CPU caps (loads are CPU work)
+HITCH = 1.4  # a frame this many times the target's frame time long is a hitch
+HITCH_ABS = 0.02  # a lowered cap is kept only if the share of hitches grows by less than this,
+HITCH_FACTOR = 2  # or stays under this many times what it was at the caps before
+LEARNED = os.environ.get("KETTLE_POWER_LEARNED", "/var/lib/kettle-power/learned.json")
+LEARN_MIN = 60  # ticks a game held its target (at a target) before what it held at is used
+LEARN_SHARE = 0.8  # start at the cap the game held at or below for this share of the time
+LEARN_DECAY = 1800  # ticks remembered per game and target: more and every count is halved
+LEARN_BAIL = 4  # raises this soon after a learned start: the memory is off, start from no caps
+LEARN_BAIL_TICKS = 30
+LEARN_SAVE = 60  # ticks between writes of learned.json while something changed
+LEARN_GAMES = 500  # games and targets remembered, the least recently played go first
 MAX_GAMES = 500  # games with settings of their own kept, the least recently set go first
 CPPC_STEP_KHZ = 100_000  # caps offered for a cluster without a frequency table (cppc_cpufreq)
 
@@ -225,11 +244,19 @@ def read_fps():
     text, mtime = got
     kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     try:
-        return {"fps": float(kv["fps"]), "refresh": int(kv.get("refresh") or 0),
-                "steam_focused": kv.get("steam_focused") == "1",
-                "age": time.time() - mtime}
+        f = {"fps": float(kv["fps"]), "refresh": int(kv.get("refresh") or 0),
+             "steam_focused": kv.get("steam_focused") == "1",
+             "age": time.time() - mtime}
     except (KeyError, ValueError, OverflowError):
         return None
+    times = []
+    for t in (kv.get("frametimes") or "").split(","):  # the last one may be cut off
+        try:
+            times.append(float(t))
+        except ValueError:
+            pass
+    f["frametimes"] = times
+    return f
 
 
 class Hardware:
@@ -287,6 +314,7 @@ class Hardware:
         self.charge_current = self._supply_attr("constant_charge_current")
         self.charge_behaviour = self._supply_attr("charge_behaviour")
         self._stat = None
+        self.core_busy = {}
 
     def _supply_attr(self, name):
         """The battery's or else the charger's power supply file of that name, if it has one."""
@@ -355,13 +383,17 @@ class Hardware:
                 vals = [int(x) for x in parts[1:]]
                 now[parts[0]] = (sum(vals), vals[3] + vals[4])  # total, idle + iowait
         prev, self._stat = self._stat, now
+        self.core_busy = {}  # cpu number -> its load since the last call, 0..1
         if not prev:
             return 0.0
-        busy = 0.0
         for k, (tot, idle) in now.items():
-            if k in prev and tot > prev[k][0]:
-                busy = max(busy, 1 - (idle - prev[k][1]) / (tot - prev[k][0]))
-        return busy
+            if k in prev and tot > prev[k][0] and k[3:].isdigit():
+                self.core_busy[int(k[3:])] = 1 - (idle - prev[k][1]) / (tot - prev[k][0])
+        return max(self.core_busy.values(), default=0.0)
+
+    def cluster_busy(self, c):
+        """Busiest online CPU of a cluster at the last cpu_busy call, 0..1."""
+        return max((self.core_busy.get(i, 0.0) for i in c["cpus"]), default=0.0)
 
     def gpu_busy(self):
         v = read_int(self.gpu_load_path) if self.gpu_load_path else None
@@ -445,8 +477,15 @@ class Daemon:
         self.cpu_load = 0.0  # busiest CPU over the last tick
         self.fps_limit = 0  # Steam's frame rate limit (from Device Settings), 0: none
         self.ticks = 0
-        self.auto_reset()
         self.cpu_ladder = self._cpu_ladder()
+        # Auto TDP's units: the GPU and each CPU cluster, each with its own steps (the TDP
+        # limit's CPU steps are one ladder for all clusters)
+        self.auto_units = (["gpu"] if self.hw.gpu else []) + [f"cpu:{c['name']}" for c in self.hw.clusters]
+        self.auto_clusters = {f"cpu:{c['name']}": c for c in self.hw.clusters}
+        self.learned = self.learn_load()
+        self.learned_dirty = False
+        self.learned_saved = 0  # tick of the last write
+        self.auto_reset()
         self.conn = None
 
     # --- settings ---
@@ -597,10 +636,10 @@ class Daemon:
         prof = self.profiles.get(steam["profile"], {})
         game = self.game()["cpu"]
         cpu = {}
-        step_cpu = max(self.tdp_cpu, self.auto_cpu)  # the TDP limit's and Auto TDP's, the lower cap
-        step_gpu = max(self.tdp_gpu, self.auto_gpu)
+        step_gpu = max(self.tdp_gpu, self.auto_steps.get("gpu", 0))  # the TDP limit's and Auto TDP's, the lower cap
         for c in self.hw.clusters:
             cap = max(c["freqs"])
+            step_cpu = max(self.tdp_cpu, 0 if self.auto_loading else self.auto_steps[f"cpu:{c['name']}"])
             for src in (prof.get(c["name"]), game.get(c["name"]),
                         self.cpu_ladder[step_cpu][c["name"]] if step_cpu else None):
                 if src:
@@ -793,8 +832,21 @@ class Daemon:
     # --- Auto TDP ---
 
     def auto_reset(self):
-        self.auto_cpu = 0  # Auto TDP's steps down the CPU ladder and the GPU table, as tdp_cpu/gpu
-        self.auto_gpu = 0
+        # Auto TDP's steps per unit, down the CPU ladder (a cluster's share of its top
+        # frequency) and the GPU table, as tdp_cpu/gpu
+        self.auto_steps = {u: 0 for u in self.auto_units}
+        self.auto_key = None  # the game, target and GPU mode judged: what learned.json keeps it under
+        self.auto_learned = False  # the steps came from learned.json
+        self.auto_learned_at = 0  # tick they did
+        self.auto_raises = 0  # raises since then
+        self.auto_pending = False  # a learned start waits for the game to hold its target
+        self.auto_held = 0  # ticks in a row it has, toward that
+        # units whose search found their cap this time (a lower one failed or was blocked, a
+        # raise, the bottom, or a learned start): only their caps are learned. The first
+        # Skyrim session spent half its 5 minutes walking down from the top; learned, that
+        # walk put the next session's start at full clocks.
+        self.auto_settled = set()
+        self.auto_loading = False  # a loading screen: Auto TDP's CPU caps are off
         self.auto_wait = 0
         self.auto_steady = 0  # ticks the game has held its target at these caps
         self.auto_idle = 0  # ticks without a frame rate to judge
@@ -803,37 +855,214 @@ class Daemon:
         self.auto_last = None  # the unit lowered last, blamed if the game falls short next
         self.auto_block = {}  # unit -> (step it fell short at, tick it may be tried again)
         self.auto_fails = {}  # (unit, step) -> times the game fell short there
-        self.auto_peak = {"cpu": 0.0, "gpu": 0}  # highest CPU share / GPU clock while holding
+        self.auto_peak = {u: 0 for u in self.auto_units}  # highest GPU clock / CPU share while holding
         self.auto_from = {}  # unit -> its step before it was lowered last, where a failure goes back to
         self.auto_gpu_prev = None  # the GPU's load a tick before
         self.auto_reach = []  # frame rates below the target without Auto TDP's caps, the latest last
         self.auto_probe = 0  # ticks holding a reached rate below the target under the caps
-        self.auto_probe_back = None  # (cpu step, gpu step, rate held) while the caps are off to check it
+        self.auto_probe_back = None  # (steps, rate held) while the caps are off to check it
         self.auto_fps = None  # the frame rate and target judged last (Device Settings' Diagnostics readout)
         self.auto_target = None
+        self.auto_hbase = None  # share of frames that hitch at the caps kept, None: not measured yet
+        self.auto_hwin = [0, 0]  # hitches and frames toward the first measurement of it
+        self.auto_trial = None  # the cap lowered last while it is judged (see auto_lower)
 
     def auto_on(self):
         return bool(self.active) and self.game()["auto_tdp"]
+
+    def auto_capped(self):
+        return any(self.auto_steps.values())
+
+    # each unit's steps: the GPU's down its table, a cluster's down the CPU ladder
+
+    def unit_top(self, unit):
+        return len(self.gpu_steps()) - 1 if unit == "gpu" else len(self.cpu_ladder) - 1
+
+    def unit_freq(self, unit, step):
+        """A unit's cap at a step: the GPU's in MHz, a cluster's in kHz."""
+        if unit == "gpu":
+            gf = self.gpu_steps()
+            return gf[max(0, len(gf) - 1 - step)] // 1_000_000
+        return self.cpu_ladder[min(step, len(self.cpu_ladder) - 1)][self.auto_clusters[unit]["name"]]
+
+    def unit_step(self, unit, freq):
+        """The lowest cap (highest step) at or above a frequency, as unit_freq gives it: step 0
+        for one above the top."""
+        best = 0
+        for s in range(self.unit_top(unit) + 1):
+            if self.unit_freq(unit, s) >= freq:
+                best = s
+        return best
+
+    def unit_busy(self, unit, gpu_busy):
+        return gpu_busy if unit == "gpu" else self.hw.cluster_busy(self.auto_clusters[unit])
+
+    # --- what Auto TDP learned ---
+
+    def learn_load(self):
+        """learned.json: {"games": {"<appid>|<target>|<gpu mode>": entry}}. An entry: "held"
+        {unit: {cap: ticks the game held its target at that cap}}, "fails" {unit: {cap: times it
+        fell short there}}, "reach" (the rate it held below the target, or null), "used" (time).
+        Anything that isn't valid is dropped."""
+        out = {"games": {}}
+        try:
+            with open(LEARNED) as f:
+                saved = json.load(f)
+        except FileNotFoundError:
+            return out
+        except (OSError, ValueError) as e:
+            log(f"{LEARNED} isn't valid ({e}): starting from nothing learned")
+            return out
+
+        def counts(d):
+            return {str(k): float(v) for k, v in d.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0} if isinstance(d, dict) else {}
+
+        games = saved.get("games") if isinstance(saved, dict) else None
+        for k, e in (games.items() if isinstance(games, dict) else ()):
+            if not isinstance(e, dict) or k.count("|") != 2:
+                continue
+            reach = e.get("reach")
+            out["games"][k] = {
+                "held": {u: counts(h) for u, h in (e.get("held") or {}).items() if u in self.auto_units} if isinstance(e.get("held"), dict) else {},
+                "fails": {u: counts(h) for u, h in (e.get("fails") or {}).items() if u in self.auto_units} if isinstance(e.get("fails"), dict) else {},
+                "reach": float(reach) if isinstance(reach, (int, float)) and not isinstance(reach, bool) and reach > 0 else None,
+                "used": e.get("used") if isinstance(e.get("used"), (int, float)) else 0}
+        return out
+
+    def learn_save(self):
+        g = self.learned["games"]
+        for k in sorted(g, key=lambda k: g[k]["used"])[:-LEARN_GAMES]:
+            del g[k]
+        self.learned_saved = self.ticks
+        self.learned_dirty = False
+        try:
+            os.makedirs(os.path.dirname(LEARNED), exist_ok=True)
+            tmp = LEARNED + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.learned, f, separators=(",", ":"))
+            os.replace(tmp, LEARNED)
+        except OSError as e:
+            log(f"saving {LEARNED}: {e}")
+
+    def learn_entry(self):
+        e = self.learned["games"].setdefault(self.auto_key, {"held": {}, "fails": {}, "reach": None, "used": 0})
+        e["used"] = int(time.time())
+        self.learned_dirty = True
+        return e
+
+    def learn_hold(self, ticks=1):
+        """The caps the game held its target at, for ticks more (units still walking down to
+        theirs aren't counted)."""
+        if not self.auto_settled:
+            return
+        e = self.learn_entry()
+        for u, s in self.auto_steps.items():
+            if u not in self.auto_settled:
+                continue
+            h = e["held"].setdefault(u, {})
+            cap = str(self.unit_freq(u, s))
+            h[cap] = h.get(cap, 0) + ticks
+            # the latest count most: an update or other settings change what a game needs
+            if sum(h.values()) > LEARN_DECAY:
+                e["held"][u] = {c: n / 2 for c, n in h.items() if n >= 1}
+
+    def learn_fail(self, unit, step, by=1):
+        """The game fell short at a unit's step (by=1), or held there (by=-1)."""
+        e = self.learn_entry()
+        f = e["fails"].setdefault(unit, {})
+        cap = str(self.unit_freq(unit, step))
+        n = min(10, f.get(cap, 0) + by)
+        if n > 0:
+            f[cap] = n
+        else:
+            f.pop(cap, None)
+            if not f:
+                del e["fails"][unit]
+
+    def learn_ready(self):
+        """The learned entry for this game and target, if it has enough to start from."""
+        e = self.learned["games"].get(self.auto_key)
+        if e and all(sum(e["held"].get(u, {}).values()) >= LEARN_MIN for u in self.auto_units):
+            return e
+        return None
+
+    def learn_start(self):
+        """Steps to start from, from what the game held at this target before: per unit the cap
+        it held at or below for LEARN_SHARE of the time (a heavier scene doesn't fall short at
+        once). Whether there was enough to start from."""
+        e = self.learn_ready()
+        if not e:
+            return False
+        for u in self.auto_units:
+            caps = sorted((float(c), n) for c, n in e["held"][u].items())
+            total, run, cap = sum(n for _, n in caps), 0, caps[-1][0]
+            for c, n in caps:
+                run += n
+                if run >= total * LEARN_SHARE:
+                    cap = c
+                    break
+            self.auto_steps[u] = self.unit_step(u, cap)
+            # a step that failed before is tried again, but kept off longer at once if it fails
+            # again. Not kept off from the start: one that failed in a heavier scene was kept off
+            # for whole sessions, never held to count down its failures, and the caps ratcheted
+            # up session after session.
+            for c, n in (e["fails"].get(u) or {}).items():
+                step = self.unit_step(u, float(c))
+                if step > self.auto_steps[u] and self.unit_freq(u, step) == float(c):
+                    self.auto_fails[(u, step)] = min(2, int(n))
+        if e["reach"]:
+            self.auto_reach[:] = [e["reach"]]
+        self.auto_learned, self.auto_learned_at, self.auto_raises = True, self.ticks, 0
+        self.auto_settled = set(self.auto_units)
+        log(f"Auto TDP: {self.auto_key} starts from what it held before: "
+            + ", ".join(f"{u} {self.unit_freq(u, s)}" for u, s in self.auto_steps.items())
+            + (f", {e['reach']:.0f} fps" if e["reach"] else ""))
+        return True
+
+    # --- the search ---
+
+    def auto_back(self, unit, why):
+        """The cap lowered last made the game fall short: back up to where it was lowered from (a
+        lowering may skip steps), and keep off the step below that for a while, longer each
+        time it fails again."""
+        step = self.auto_steps[unit]
+        back = max(0, min(step - 1, self.auto_from.get(unit, step - 1)))
+        fails = self.auto_fails[(unit, back + 1)] = self.auto_fails.get((unit, back + 1), 0) + 1
+        self.auto_block[unit] = (back + 1, self.ticks + AUTO_BACKOFF * min(AUTO_BACKOFF_MAX, 2 ** (fails - 1)))
+        self.learn_fail(unit, back + 1)
+        self.auto_steps[unit] = back
+        self.auto_settled.add(unit)
+        self.auto_last = None
+        self.auto_trial = None
+        if why != "fps":
+            log(f"Auto TDP: {unit} back to {self.unit_freq(unit, back)}: {why}")
 
     def auto_tick(self):
         """Auto TDP: lower a cap while the game holds its target frame rate, raise one as soon as
         it falls short. Returns whether the caps changed."""
         if not self.auto_on():
-            changed = bool(self.auto_cpu or self.auto_gpu)
+            changed = self.auto_capped()
             if changed or self.auto_target:
                 self.auto_reset()
             return changed
         f = read_fps()
         if f is None or f["age"] > FPS_STALE or f["steam_focused"] or f["fps"] < FPS_LOADING:
             # nothing to judge (Steam's UI in front, the game paused or loading): hold the caps,
-            # and after a while lift them, to search again from the top once the game is back.
-            # A loading screen still draws (Borderlands 2's at about 1 fps): taken as the rate
-            # the game reaches, it was held as the target and the caps went to the bottom.
+            # and after a while lift them, to search again from the top (or what the game held
+            # before) once the game is back. A loading screen still draws (Borderlands 2's at
+            # about 1 fps): taken as the rate the game reaches, it was held as the target and
+            # the caps went to the bottom. While one shows, the CPU caps are off: a load is CPU
+            # work (decompressing, building pipelines), and low caps only make it longer.
             self.auto_fps = None
             self.auto_idle += 1
-            if self.auto_idle >= AUTO_RESET and (self.auto_cpu or self.auto_gpu):
+            if self.auto_idle >= AUTO_RESET and self.auto_capped():
                 self.auto_reset()
                 return True
+            loading = AUTO_LOAD_LIFT and f is not None and f["age"] <= FPS_STALE and not f["steam_focused"]
+            if loading != self.auto_loading:
+                self.auto_loading = loading
+                return any(s for u, s in self.auto_steps.items() if u != "gpu")
             return False
         target = self.fps_limit or f["refresh"]
         if f["refresh"]:
@@ -841,6 +1070,27 @@ class Daemon:
         if target <= 0:
             return False
         self.auto_idle = 0
+        if self.auto_loading:
+            # the load is over: its CPU caps back, and a moment before judging them
+            self.auto_loading = False
+            self.auto_prev = None
+            self.auto_wait = AUTO_DWELL
+            if any(s for u, s in self.auto_steps.items() if u != "gpu"):
+                return True
+        # a game, target or GPU mode of its own: start from what it held there before, if it did
+        key = f"{self.active}|{round(target)}|{self.state['steam']['gpu_level']}"
+        if key != self.auto_key:
+            was = self.auto_capped()
+            if self.auto_key is not None:
+                self.auto_reset()
+            self.auto_key = key
+            # applied once the game holds its target: right after a loading screen Skyrim
+            # streams for a while, fell short at once at the learned caps, and the memory was
+            # thrown away
+            self.auto_pending = self.learn_ready() is not None
+            self.auto_held = 0
+            if was:
+                return True
         # over two seconds: a game whose frames miss a refresh now and then (Skyrim at 60 fps
         # does at any clock) dips a frame or two in one second
         fps = f["fps"] if self.auto_prev is None else (f["fps"] + self.auto_prev) / 2
@@ -851,7 +1101,7 @@ class Daemon:
         # before (each is the GPU's last 50 ms): the frame rate is the GPU's, and no CPU clock
         # raises it. The game holds all it can, and a CPU cap that starts to hold it back shows
         # as the GPU idling.
-        gpu_bound = (under and gpu_busy is not None and self.auto_gpu == 0
+        gpu_bound = (under and gpu_busy is not None and self.auto_steps.get("gpu", 0) == 0
                      and min(gpu_busy, self.auto_gpu_prev if self.auto_gpu_prev is not None else gpu_busy) >= AUTO_GPU_BUSY)
         self.auto_gpu_prev = gpu_busy
         if gpu_busy is None:
@@ -861,7 +1111,8 @@ class Daemon:
         # fall short of whatever the caps. A rate well above it under the caps (a lighter scene)
         # is held from then on.
         reach = self.auto_reach
-        if not (self.auto_cpu or self.auto_gpu):
+        capped = self.auto_capped()
+        if not capped:
             if under:
                 reach.append(fps)
                 del reach[:-AUTO_REACH]
@@ -870,7 +1121,7 @@ class Daemon:
         elif reach and fps * AUTO_UNDER > max(reach):
             reach[:] = [fps]
         goal = target
-        if len(reach) >= AUTO_SETTLE or (reach and (self.auto_cpu or self.auto_gpu)):
+        if len(reach) >= AUTO_SETTLE or (reach and capped):
             goal = min(target, sorted(reach)[len(reach) // 2])
         self.auto_fps, self.auto_target = f["fps"], round(goal)
         # a lighter scene that the caps keep at the rate held looks just like a game at its own
@@ -880,23 +1131,24 @@ class Daemon:
             if not under:
                 self.auto_probe_back = None  # it reaches the target now
             elif len(reach) >= AUTO_SETTLE:
-                cpu, gpu, held = self.auto_probe_back
+                steps, held = self.auto_probe_back
                 self.auto_probe_back = None
                 if goal * AUTO_UNDER <= held:
-                    self.auto_cpu, self.auto_gpu = cpu, gpu
+                    self.auto_steps.update(steps)
                     self.auto_wait = AUTO_DWELL
                     return True
             else:
                 return False
-        elif goal < target and (self.auto_cpu or self.auto_gpu) and not gpu_bound:
+        elif goal < target and capped and not gpu_bound:
             # (not with the GPU at its limit: no CPU cap holds the game back then, and the GPU
             # idling shows when one starts to)
             self.auto_probe += 1
             if self.auto_probe >= AUTO_PROBE:
                 self.auto_probe = 0
-                self.auto_probe_back = (self.auto_cpu, self.auto_gpu, goal)
-                self.auto_cpu = self.auto_gpu = 0
+                self.auto_probe_back = (dict(self.auto_steps), goal)
+                self.auto_steps = {u: 0 for u in self.auto_units}
                 self.auto_last = None
+                self.auto_trial = None
                 self.auto_prev = None  # the frame rates measured from here are the uncapped ones
                 reach.clear()
                 return True
@@ -906,95 +1158,162 @@ class Daemon:
         if self.auto_wait and not (short and self.auto_last):
             self.auto_wait -= 1
             return False
-        before = (self.auto_cpu, self.auto_gpu)
+        before = dict(self.auto_steps)
         if short:
             self.auto_steady = 0
+            self.auto_held = 0
             # a cap is to blame only on a unit at its limit: the GPU busy at its cap, a CPU
             # cluster running at its cap (the game's threads spread over every core, so no
             # core's load tells). Otherwise the game stutters by itself (streaming, shader
             # compiles) unless that goes on.
             cpu_caps = self.targets()[0]
-            limit = {"gpu": self.auto_gpu > 0 and gpu_busy >= AUTO_GPU_BUSY,
-                     "cpu": self.auto_cpu > 0 and any(
-                         (read_int(f"{c['path']}/scaling_cur_freq") or 0) >= cpu_caps[c["name"]] for c in self.hw.clusters)}
+            limit = {u: s > 0 and (gpu_busy >= AUTO_GPU_BUSY if u == "gpu" else
+                                   (read_int(f"{self.auto_clusters[u]['path']}/scaling_cur_freq") or 0)
+                                   >= cpu_caps[self.auto_clusters[u]["name"]])
+                     for u, s in self.auto_steps.items()}
             stuck = self.auto_short >= AUTO_STUCK or fps < goal * 0.85
             if self.auto_last and (limit[self.auto_last] or stuck):
-                # the last cap lowered did it: back up to where it was lowered from (a lowering
-                # may skip steps), and keep off the step below that for a while, longer each
-                # time it fails again
-                unit = self.auto_last
-                step = getattr(self, f"auto_{unit}")
-                back = max(0, min(step - 1, self.auto_from.get(unit, step - 1)))
-                fails = self.auto_fails[(unit, back + 1)] = self.auto_fails.get((unit, back + 1), 0) + 1
-                self.auto_block[unit] = (back + 1, self.ticks + AUTO_BACKOFF * min(AUTO_BACKOFF_MAX, 2 ** (fails - 1)))
-                setattr(self, f"auto_{unit}", back)
-                self.auto_last = None
-            elif limit["gpu"] or limit["cpu"] or stuck:
+                self.auto_back(self.auto_last, "fps")
+            elif any(limit.values()) or stuck:
                 # the game got heavier: give a unit at its limit its clock back, the GPU first,
-                # else the busier one; faster when far short. A GPU busy at its cap is the limit
-                # even when a CPU cluster runs at its cap too: under a low cap a loaded cluster
-                # always does, and the busiest core (a game's main thread) reads ~100% at any
-                # clock, so comparing loads raised the CPU. PoE2 at 40 fps on the KONKR sat at 36
-                # for 30 s, GPU 99% busy at its 525 MHz cap, while the CPU caps climbed to
-                # 2.7 GHz (8 -> 15 W); one GPU step gave it back its 40. A game that was the
-                # CPU's after all shows the GPU idling at the next shortfall.
+                # else the busiest cluster at its cap; faster when far short. A GPU busy at its
+                # cap is the limit even when a CPU cluster runs at its cap too: under a low cap a
+                # loaded cluster always does, and the busiest core (a game's main thread) reads
+                # ~100% at any clock, so comparing loads raised the CPU. PoE2 at 40 fps on the
+                # KONKR sat at 36 for 30 s, GPU 99% busy at its 525 MHz cap, while the CPU caps
+                # climbed to 2.7 GHz (8 -> 15 W); one GPU step gave it back its 40. A game that
+                # was the CPU's after all shows the GPU idling at the next shortfall.
+                self.auto_trial = None
+                cpus = [u for u in self.auto_steps if u != "gpu"]
                 for _ in range(2 if fps < goal * 0.85 else 1):
-                    gpu_first = limit["gpu"] or (not limit["cpu"] and gpu_busy >= self.cpu_load)
-                    if (gpu_first or not self.auto_cpu) and self.auto_gpu:
-                        self.auto_gpu -= 1
-                    elif self.auto_cpu:
-                        self.auto_cpu -= 1
+                    at_cap = [u for u in cpus if limit[u] and self.auto_steps[u]]
+                    gpu_first = limit.get("gpu") or (not at_cap and gpu_busy >= self.cpu_load)
+                    raise_cpu = at_cap or [u for u in cpus if self.auto_steps[u]]
+                    if (gpu_first or not raise_cpu) and self.auto_steps.get("gpu"):
+                        self.auto_steps["gpu"] -= 1
+                        self.auto_settled.add("gpu")
+                    elif raise_cpu:
+                        u = max(raise_cpu, key=lambda u: self.unit_busy(u, gpu_busy))
+                        self.auto_steps[u] -= 1
+                        self.auto_settled.add(u)
+                if self.auto_learned and self.ticks - self.auto_learned_at <= LEARN_BAIL_TICKS:
+                    self.auto_raises += 1
+                    if self.auto_raises >= LEARN_BAIL:
+                        # the learned start keeps falling short (an update, other settings):
+                        # search from no caps, and what it holds from here is learned anew
+                        log(f"Auto TDP: {self.auto_key} falls short at what it held before: searching from no caps")
+                        self.auto_steps = {u: 0 for u in self.auto_units}
+                        self.auto_learned = False
+                        self.auto_settled = set()
+                        self.auto_block, self.auto_fails = {}, {}
         else:
+            if self.auto_pending:
+                # no caps until the game holds its target, then what it held before
+                self.auto_held += 1
+                if self.auto_held < AUTO_SETTLE:
+                    return False
+                self.auto_pending = False
+                if self.learn_start():
+                    self.auto_steady = 0
+                    self.auto_wait = AUTO_DWELL
+                    return True
             self.auto_steady += 1
-            if self.hw.gpu:
-                self.auto_peak["gpu"] = max(self.auto_peak["gpu"], read_int(f"{self.hw.gpu}/cur_freq", 0))
-            for c in self.hw.clusters:
-                cur = read_int(f"{c['path']}/scaling_cur_freq")
-                if cur:
-                    self.auto_peak["cpu"] = max(self.auto_peak["cpu"], cur / c["base_max"])
+            for u in self.auto_units:
+                if u == "gpu":
+                    self.auto_peak[u] = max(self.auto_peak[u], read_int(f"{self.hw.gpu}/cur_freq", 0))
+                else:
+                    c = self.auto_clusters[u]
+                    cur = read_int(f"{c['path']}/scaling_cur_freq")
+                    if cur:
+                        self.auto_peak[u] = max(self.auto_peak[u], cur / c["base_max"])
+            # frame pacing: the share of frames well over the goal's frame time, against what it
+            # was at the caps before a lowering. An average that holds can hide hitches a cap adds.
+            times = f["frametimes"]
+            hitches = sum(1 for t in times if t > HITCH * 1000 / goal)
+            trial = self.auto_trial
+            if trial:
+                trial["h"] += hitches
+                trial["n"] += len(times)
+                trial["held"] += 1
+            else:
+                self.learn_hold()
+                if self.auto_hbase is None:
+                    self.auto_hwin[0] += hitches
+                    self.auto_hwin[1] += len(times)
+                    if self.auto_hwin[1] >= 3 * goal:
+                        self.auto_hbase = self.auto_hwin[0] / self.auto_hwin[1]
+                elif times:
+                    self.auto_hbase += 0.05 * (hitches / len(times) - self.auto_hbase)
+            if goal < target:
+                self.learn_entry()["reach"] = round(goal, 1)
+            elif not reach and not capped:
+                self.learn_entry()["reach"] = None
             if self.auto_steady >= AUTO_SETTLE:
+                if trial:
+                    share = trial["h"] / trial["n"] if trial["n"] else 0.0
+                    base = self.auto_hbase
+                    if (base is not None and trial["n"] >= 2 * goal and share > HITCH_ABS
+                            and share > max(base * HITCH_FACTOR, base + HITCH_ABS)):
+                        self.auto_back(trial["unit"], f"{share:.0%} of frames hitch, {base:.0%} before")
+                        self.auto_steady = 0
+                        self.auto_wait = AUTO_DWELL
+                        return True
+                    # the step holds: what it held at, and its hitches the new normal
+                    self.learn_hold(trial["held"])
+                    self.learn_fail(trial["unit"], trial["to"], -1)
+                    if base is not None:
+                        self.auto_hbase = base + 0.3 * (share - base)
+                    self.auto_trial = None
                 self.auto_lower(gpu_busy, gpu_bound)
-        if (self.auto_cpu, self.auto_gpu) != before:
+        if self.auto_steps != before:
             self.auto_wait = AUTO_DWELL
             return True
         return False
 
     def auto_lower(self, gpu_busy, gpu_bound=False):
-        """One cap lower, on the less busy unit not kept off its next step (the CPU only while the
-        GPU is the limit). A cap above what the unit ran at lately changes nothing, so it goes
-        straight to the first one below that."""
+        """One cap lower, on the least busy unit not kept off its next step (a CPU cluster only
+        while the GPU is the limit). A cap above what the unit ran at lately changes nothing, so
+        it goes straight to the first one below that."""
         self.auto_steady = 0
-        gf = self.gpu_steps()
-        # first step whose cap is below the peak: GPU caps run down the table, CPU shares down
-        # the ladder (1 at step 0, 0.3 at the last); no peak read, no skipping
         peak = self.auto_peak
-        bind = {"gpu": sum(1 for f in gf if f >= peak["gpu"]) if peak["gpu"] else 0,
-                "cpu": next((k for k in range(CPU_STEPS) if 1 - k * 0.7 / (CPU_STEPS - 1) < peak["cpu"]),
-                            CPU_STEPS - 1) if peak["cpu"] else 0}
-        top = {"gpu": len(gf) - 1, "cpu": len(self.cpu_ladder) - 1}
-        busy = {"gpu": gpu_busy, "cpu": self.cpu_load}
-        self.auto_peak = {"cpu": 0.0, "gpu": 0}
         options = {}
-        for unit in ("cpu",) if gpu_bound else ("gpu", "cpu"):
-            limit = top[unit]
-            block = self.auto_block.get(unit)
+        for u in self.auto_units:
+            if gpu_bound and u == "gpu":
+                continue
+            top = self.unit_top(u)
+            # first step whose cap is below the peak: GPU caps run down the table, CPU shares
+            # down the ladder (1 at step 0, 0.3 at the last); no peak read, no skipping
+            if not peak[u]:
+                bind = 0
+            elif u == "gpu":
+                bind = sum(1 for f in self.gpu_steps() if f >= peak[u])
+            else:
+                bind = next((k for k in range(CPU_STEPS) if 1 - k * 0.7 / (CPU_STEPS - 1) < peak[u]), CPU_STEPS - 1)
+            block = self.auto_block.get(u)
             if block and self.ticks < block[1]:
-                limit = min(limit, block[0] - 1)
-            step = getattr(self, f"auto_{unit}")
-            if step < limit:
-                options[unit] = min(limit, max(step + 1, bind[unit]))
-        if options:
-            unit = min(options, key=lambda u: busy[u])  # a tie goes to the GPU
-            self.auto_from[unit] = getattr(self, f"auto_{unit}")
-            setattr(self, f"auto_{unit}", options[unit])
-            self.auto_last = unit
+                top = min(top, block[0] - 1)
+            step = self.auto_steps[u]
+            if step < top:
+                options[u] = min(top, max(step + 1, bind))
+            else:
+                self.auto_settled.add(u)  # at its bottom, or kept off the next step
+        self.auto_peak = {u: 0 for u in self.auto_units}
+        if not options:
+            return
+        unit = min(options, key=lambda u: self.unit_busy(u, gpu_busy))  # a tie goes to the GPU
+        self.auto_from[unit] = self.auto_steps[unit]
+        # judged at the next AUTO_SETTLE ticks: its hitches, and what it held at
+        self.auto_trial = {"unit": unit, "from": self.auto_steps[unit], "to": options[unit], "h": 0, "n": 0, "held": 0}
+        self.auto_steps[unit] = options[unit]
+        self.auto_last = unit
 
     def gpu_steps_changed(self):
         """The GPU table the TDP limit and Auto TDP step through changed (auto <-> manual):
         their steps kept within it, and Auto TDP's record of the old table's steps dropped."""
         top = max(0, len(self.gpu_steps()) - 1)
         self.tdp_gpu = min(self.tdp_gpu, top)
-        self.auto_gpu = min(self.auto_gpu, top)
+        if "gpu" in self.auto_steps:
+            self.auto_steps["gpu"] = min(self.auto_steps["gpu"], top)
         self.auto_block.pop("gpu", None)
         self.auto_fails = {k: v for k, v in self.auto_fails.items() if k[0] != "gpu"}
 
@@ -1063,12 +1382,14 @@ class Daemon:
         changed = self.guarded("Auto TDP", self.auto_tick) or changed
         if changed:
             self.apply_caps()
+        if self.learned_dirty and self.ticks - self.learned_saved >= LEARN_SAVE:
+            self.learn_save()
 
     def fast(self):
         """Whether a tick is needed every second: for a fan setting held here (and its full
         speed from full_speed_temp), the TDP limit, Auto TDP, or someone reading the draw."""
         return (self.fan_saved_cdev is not None or self.fan_setting()["mode"] != "auto"
-                or self.tdp_on() or self.auto_on() or bool(self.tdp_cpu or self.tdp_gpu or self.auto_cpu or self.auto_gpu)
+                or self.tdp_on() or self.auto_on() or bool(self.tdp_cpu or self.tdp_gpu or self.auto_capped())
                 or time.monotonic() < self.watch_until)
 
     def schedule(self, seconds=None):
@@ -1221,7 +1542,11 @@ class Daemon:
             "tdp_limiting": bool(self.tdp_cpu or self.tdp_gpu),
             "auto_tdp": {"on": self.auto_on(), "target": self.auto_target, "fps_limit": self.fps_limit,
                          "fps": None if self.auto_fps is None else round(self.auto_fps, 1),
-                         "limiting": bool(self.auto_cpu or self.auto_gpu)},
+                         "limiting": self.auto_capped(),
+                         "learned": self.auto_learned,  # started from what this game held before
+                         "loading": self.auto_loading,
+                         "hitches": None if self.auto_hbase is None else round(self.auto_hbase, 3),
+                         "caps": {u: self.unit_freq(u, s) for u, s in self.auto_steps.items()}},
             "steam": {**self.state["steam"], "charge_limit": self.charge_limit() if self.charge_ok else None},
             "battery": {"status": read(f"{hw.battery}/status"), "capacity": read_int(f"{hw.battery}/capacity")}
                        if hw.battery else {"status": None, "capacity": None},
@@ -1266,7 +1591,21 @@ class Daemon:
         if name == "GetGame":
             appid = args[0] or "default"
             g = self.state["games"]
-            return json.dumps({"custom": appid in g, "settings": g.get(appid) or g["default"]})
+            return json.dumps({"custom": appid in g, "settings": g.get(appid) or g["default"],
+                               "learned": any(k.startswith(appid + "|") for k in self.learned["games"])})
+        if name == "ForgetAutoTdp":
+            # what Auto TDP learned for a game, at every target: it searches from no caps again
+            appid = args[0]
+            keys = [k for k in self.learned["games"] if k.startswith(appid + "|")]
+            for k in keys:
+                del self.learned["games"][k]
+            if keys:
+                log(f"Auto TDP: forgot what {appid} held at")
+                self.learn_save()
+                if appid == self.active:
+                    self.auto_reset()
+                    self.apply_caps()
+            return ""
         if name == "SetGame":
             appid, settings = args[0] or "default", json.loads(args[1] or "null")
             g = self.state["games"]
@@ -1322,8 +1661,8 @@ class Daemon:
         if name == "SetFpsLimit":
             limit = max(0, int(args[0]))
             if limit != self.fps_limit:
+                # (Auto TDP starts again at the next tick: its memory is per target)
                 self.fps_limit = limit
-                self.auto_block, self.auto_fails = {}, {}  # what fell short at the old target may hold the new one
                 log(f"Steam's frame rate limit: {limit or 'none'}")
             return ""
         if name == "SetActiveGame":
@@ -1331,6 +1670,8 @@ class Daemon:
                 self.active = args[0]
                 log(f"active game: {self.active or 'none'}")
                 self.auto_reset()
+                if self.learned_dirty:
+                    self.learn_save()
                 self.apply()
                 self.fan_tick()
                 self.wake()
@@ -1384,6 +1725,8 @@ class Daemon:
         Gio.bus_own_name(BUS, BUS_NAME, Gio.BusNameOwnerFlags.NONE, self.on_bus, None,
                          lambda *_: log(f"lost the bus name {BUS_NAME}"))
         loop.run()
+        if self.learned_dirty:
+            self.learn_save()
         restore(self.hw, self)
 
 
@@ -1484,6 +1827,7 @@ INTROSPECTION = f"""<node>
     <method name="SetChargeCurrent"><arg name="ua" type="u"/></method>
     <method name="SetSleepFan"><arg name="pct" type="u"/></method>
     <method name="SetFpsLimit"><arg name="fps" type="u"/></method>
+    <method name="ForgetAutoTdp"><arg name="appid" type="s"/></method>
   </interface>
 </node>"""
 

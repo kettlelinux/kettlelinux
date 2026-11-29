@@ -31,7 +31,8 @@ type Settings = {
   auto_tdp: boolean;
 };
 type Patch = { fan?: Partial<Settings["fan"]>; cpu?: Partial<Settings["cpu"]>; auto_tdp?: boolean };
-type Game = { custom: boolean; settings: Settings };
+// learned: Auto TDP remembers the clocks this game held its frame rate at
+type Game = { custom: boolean; settings: Settings; learned?: boolean };
 // what the tab needs from kettle-powerd's status
 type Status = { steam: { fan_control: number }; auto_tdp: { fps_limit: number } };
 // the rates there are, the all-games one (0 Auto) and the games' own, by appid
@@ -49,6 +50,7 @@ const status = callable<[], Status>("perf_status");
 const getGame = callable<[appid: number | null], Game>("perf_get_game");
 // kettle-powerd merges what it gets into the game's settings (fan and cpu key by key); null resets
 const setGame = callable<[appid: number | null, settings: Patch | Settings | null], Game>("perf_set_game");
+const forgetAutoTdp = callable<[appid: number], Game>("perf_forget_auto_tdp");
 const getRefresh = callable<[], Refresh>("get_refresh");
 const setGameRefresh = callable<[appid: number, hz: number | null, running: boolean], Refresh>("set_game_refresh");
 const getLumen = callable<[appid: number | null], Lumen>("lumen_get");
@@ -137,6 +139,17 @@ function PowerSettings({ appid, name, inf, fanControl, fpsLimit }: { appid: numb
           onChange={(auto_tdp) => update({ auto_tdp })}
         />
       </PanelSectionRow>
+      {appid !== null && g.learned && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description="Auto TDP starts this game from the clocks it held its frame rate at before. After a game update or new graphics settings, forget them to search from full clocks again."
+            onClick={async () => setG(own(await forgetAutoTdp(appid)))}
+          >
+            Forget learned clocks
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
 
       {inf.fan && (
         <>
