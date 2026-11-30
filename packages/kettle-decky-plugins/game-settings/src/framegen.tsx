@@ -12,7 +12,7 @@ type Game = {
   enabled: boolean;
   flow_scale: number;
   preserve_images: boolean;
-  bypass_wsi: boolean;
+  wsi_bypass: boolean;
   refresh: number; // Hz held while the game runs
   rates: number[]; // from the backend: the rates the panel has for it
 };
@@ -24,8 +24,8 @@ const resetGame = callable<[appid: number, running: boolean], Game>("fg_reset_ga
 
 // The layer loads only with KETTLE_FG=1
 const KETTLE = "KETTLE_FG";
-// Generated frames are paced with FIFO; through gamescope's WSI layer that can show a black
-// screen or stutter
+// Off by default: through gamescope's WSI layer the layer spaces its frames itself (space = auto);
+// bypassing it (X11 presentation) is left as a per-game fallback for a black screen
 const WSI = "ENABLE_GAMESCOPE_WSI";
 // Launch options older versions wrote for the lsfg-vk engine (removed); cleared from games
 // that still have them: `env -u DISABLE_LSFGVK`, TU_DEBUG=noubwc, KETTLE_LSFG_NOUBWC=1
@@ -33,9 +33,9 @@ const LSFG_OFF = "DISABLE_LSFGVK";
 const TU = "TU_DEBUG";
 const LSFG_NOUBWC = "KETTLE_LSFG_NOUBWC";
 // Settings the layer only reads at game start (the others apply live)
-const ON_RESTART: (keyof Game)[] = ["preserve_images", "bypass_wsi"];
+const ON_RESTART: (keyof Game)[] = ["preserve_images", "wsi_bypass"];
 // Settings that live in the launch options
-const IN_LAUNCH_OPTIONS: (keyof Game)[] = ["enabled", "bypass_wsi"];
+const IN_LAUNCH_OPTIONS: (keyof Game)[] = ["enabled", "wsi_bypass"];
 
 // Launch options follow the stored settings: on -> KETTLE_FG=1 (+ WSI bypass). Older versions
 // capped the base frame rate in DXVK (DX9-11) and vkd3d-proton (DX12); the held refresh rate does
@@ -45,7 +45,7 @@ const applyLaunchOptions = (appid: number, g: Game, s: Status) => {
   return editLaunchOptions(appid, (o) => {
     // off, and no KETTLE_FG=1 left behind: a frame cap or WSI setting there is the player's own
     if (!on && !hasEnv(o, KETTLE)) return o;
-    o = withEnv(o, WSI, on && g.bypass_wsi ? "0" : null);
+    o = withEnv(o, WSI, on && g.wsi_bypass ? "0" : null);
     o = withDxvkOption(withDxvkOption(o, "dxgi.maxFrameRate", null), "d3d9.maxFrameRate", null);
     o = withEnv(o, "VKD3D_FRAME_RATE", null);
     o = withEnv(o, KETTLE, on ? "1" : null);
@@ -146,9 +146,9 @@ function FrameGenSettings({ appid, name, s, onChanged }: { appid: number; name: 
       <PanelSectionRow>
         <ToggleField
           label="Bypass gamescope WSI"
-          description="ENABLE_GAMESCOPE_WSI=0; fixes a black screen with frame generation"
-          checked={g.bypass_wsi}
-          onChange={(bypass_wsi) => update({ bypass_wsi })}
+          description="ENABLE_GAMESCOPE_WSI=0; try it if a game shows a black screen with frame generation"
+          checked={g.wsi_bypass}
+          onChange={(wsi_bypass) => update({ wsi_bypass })}
         />
       </PanelSectionRow>
       <PanelSectionRow>

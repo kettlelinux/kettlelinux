@@ -22,7 +22,10 @@ DEFAULTS = {
     "enabled": False,
     "flow_scale": 0.5,          # 0.8 costs twice the motion time on the Adreno 740, no visible gain
     "preserve_images": False,   # no extra swapchain images for generated frames
-    "bypass_wsi": True,         # ENABLE_GAMESCOPE_WSI=0 (launch option, frontend)
+    # ENABLE_GAMESCOPE_WSI=0 (launch option, frontend). Off since kettle-framegen's space = auto
+    # (2026-11-29) paces frames through gamescope's WSI layer; the X11 path it took instead paced
+    # them unevenly (Skyrim 10.5 / 22.8 ms). The older key, bypass_wsi (on by default), is dropped.
+    "wsi_bypass": False,
     "refresh": 0,               # Hz held while the game runs, twice its base frame rate; 0: 60 Hz
 }
 MULTIPLIER = 2
@@ -35,7 +38,7 @@ def _clamp(s: dict) -> dict:
         out["refresh"] = 2 * int(s["fps_cap"])
     out["refresh"] = refresh.framegen_rate(int(out["refresh"]), refresh.framegen_rates())
     out["flow_scale"] = round(max(0.25, min(1.0, float(out["flow_scale"]))), 2)
-    for k in ("enabled", "preserve_images", "bypass_wsi"):
+    for k in ("enabled", "preserve_images", "wsi_bypass"):
         out[k] = bool(out[k])
     return out
 
