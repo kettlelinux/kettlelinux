@@ -26,6 +26,9 @@ DEFAULTS = {
     # (2026-11-29) paces frames through gamescope's WSI layer; the X11 path it took instead paced
     # them unevenly (Skyrim 10.5 / 22.8 ms). The older key, bypass_wsi (on by default), is dropped.
     "wsi_bypass": False,
+    # kettle-framegen's smooth (with space): even frame pacing, at a power cost where the GPU is
+    # short of time (Skyrim 1080p, camera turning: 5.5 W even vs 4.4 W at 12/21 ms), so opt-in
+    "smooth": False,
     "refresh": 0,               # Hz held while the game runs, twice its base frame rate; 0: 60 Hz
 }
 MULTIPLIER = 2
@@ -38,7 +41,7 @@ def _clamp(s: dict) -> dict:
         out["refresh"] = 2 * int(s["fps_cap"])
     out["refresh"] = refresh.framegen_rate(int(out["refresh"]), refresh.framegen_rates())
     out["flow_scale"] = round(max(0.25, min(1.0, float(out["flow_scale"]))), 2)
-    for k in ("enabled", "preserve_images", "wsi_bypass"):
+    for k in ("enabled", "preserve_images", "wsi_bypass", "smooth"):
         out[k] = bool(out[k])
     return out
 
@@ -87,7 +90,7 @@ def _sync(games: dict[int, dict]):
             continue
         text = ("# Written by the Kettle Linux Game Settings plugin (Frame Gen)\n"
                 f"multiplier = {MULTIPLIER if s['enabled'] else 1}\nflow_scale = {s['flow_scale']}\n"
-                f"fifo = true\npreserve_images = {_fmt(s['preserve_images'])}\n")
+                f"fifo = true\npreserve_images = {_fmt(s['preserve_images'])}\nsmooth = {_fmt(s['smooth'])}\n")
         try:
             with open(path, encoding="utf-8") as f:
                 if f.read() == text:
