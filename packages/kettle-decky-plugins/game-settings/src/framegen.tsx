@@ -13,7 +13,6 @@ type Game = {
   flow_scale: number;
   preserve_images: boolean;
   wsi_bypass: boolean;
-  smooth: boolean;
   refresh: number; // Hz held while the game runs
   rates: number[]; // from the backend: the rates the panel has for it
 };
@@ -142,15 +141,6 @@ function FrameGenSettings({ appid, name, s, onChanged }: { appid: number; name: 
           description="Don't add swapchain images for generated frames (less latency, may stutter)"
           checked={g.preserve_images}
           onChange={(preserve_images) => update({ preserve_images })}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Smooth pacing"
-          description="Even frame pacing in heavy motion; uses more power when the GPU is busy"
-          checked={g.smooth}
-          disabled={g.wsi_bypass}
-          onChange={(smooth) => update({ smooth })}
         />
       </PanelSectionRow>
       <PanelSectionRow>

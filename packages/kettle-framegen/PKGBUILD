@@ -4,7 +4,7 @@
 # Proton ARM64 games (x86 code via FEX inside Wine) use the native aarch64 Vulkan loader, so
 # this one layer covers them and native arm64 games.
 pkgname=kettle-framegen
-pkgver=0.2.0.r57.g3728956
+pkgver=0.2.0.r58.g36ee71f
 pkgrel=1
 pkgdesc='Kettle Linux frame generation Vulkan layer'
 arch=(aarch64)
@@ -18,7 +18,7 @@ makedepends=(git gcc make glslang vulkan-headers)
 # with VK_KHR_present_wait2, multiplier=auto from Steam's frame limit, and swapchain, present and
 # fence fixes; (2026-11-29) space = auto: presents spaced a refresh apart through gamescope's WSI
 # layer, where FIFO doesn't hold them back. Pinned by commit
-_commit=3728956ae8cafa31cccedbc7881064f50d185231
+_commit=36ee71fd671fbfeebc4650cda6bb279fdfc801f3
 source=("$pkgname::git+$url.git#commit=$_commit")
 sha256sums=('SKIP')
 
